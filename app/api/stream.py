@@ -7,9 +7,10 @@ from fastapi import APIRouter, Request, HTTPException, Response, Query
 from fastapi.responses import JSONResponse, FileResponse, RedirectResponse
 import httpx
 from app.db import crud
-from app.services.ct_service import ct_service
+from app.services.ct_service import ct_service, _parse_iso_ts
 from app.services.drm_proxy import drm_session_manager
 from app.services.image_proxy import image_proxy
+from app.services.live_vod import live_vod_proxy
 from app.core.config import settings
 
 logger = logging.getLogger("stream_api")
@@ -382,3 +383,47 @@ async def get_drm_init(session_id: str, init_id: str):
         raise HTTPException(status_code=404, detail="DRM init segment expired or not found")
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"DRM init segment error: {str(e)}")
+
+
+@router.api_route("/live-vod/{ch_code}/{idec}/{track_id}.m3u8", methods=["GET", "HEAD"])
+async def get_live_vod_media_playlist(
+    ch_code: str,
+    idec: str,
+    track_id: str,
+    start: Optional[float] = Query(None)
+):
+    """Vrací živě synchronizovaný sliding-window HLS media playlist pro HbbTV VOD fallback."""
+    try:
+        media_text, final_url = await live_vod_proxy.get_media_playlist(
+            idec, track_id, ct_service.resolve_vod_stream
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Live VOD track not found")
+    except Exception as e:
+        logger.warning(f"Live VOD proxy error for {ch_code}/{idec}/{track_id}: {e}")
+        raise HTTPException(status_code=502, detail="Live VOD proxy error")
+
+    starts_at = start
+    if starts_at is None:
+        try:
+            live_epg = await ct_service.get_live_epg_now()
+            curr_prog = live_epg.get(ch_code, {}).get("current") or {}
+            if curr_prog.get("idec") == idec:
+                starts_at = _parse_iso_ts(curr_prog.get("startsAt"))
+        except Exception:
+            pass
+
+    sliced = live_vod_proxy.slice_media_playlist_for_live(
+        media_text=media_text,
+        media_url=final_url,
+        starts_at=starts_at,
+    )
+    return Response(
+        content=sliced,
+        media_type="application/vnd.apple.mpegurl",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+    )

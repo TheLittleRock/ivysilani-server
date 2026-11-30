@@ -16,6 +16,7 @@ from app.services.ct_service import ct_service, LIVE_CHANNELS
 from app.services.epg_service import generate_xmltv_epg
 from app.services.image_proxy import image_proxy
 from app.services.drm_proxy import drm_session_manager
+from app.services.live_vod import live_vod_proxy
 
 logger = logging.getLogger("xtream")
 router = APIRouter()
@@ -736,62 +737,58 @@ async def live_stream(
         raise HTTPException(status_code=503, detail="Unable to resolve live stream from ČT")
 
     stream_url = stream_data.get("hls_url") or stream_data["url"]
+    quality = request.query_params.get("quality")
+
+    # Pokud na kanále právě běží DRM pořad, ale ČT nabízí nešifrovaný HbbTV VOD stream,
+    # přepneme na živě synchronizovaný (sliding-window) HLS stream místo statické DRM hlášky.
+    vod_fallback_url = stream_data.get("vod_fallback_url")
+    vod_idec = stream_data.get("vod_fallback_idec")
+    if vod_fallback_url and vod_idec:
+        base_url = get_base_url(request)
+        if not stream_filename.endswith(".m3u8"):
+            auth_path = token if token else f"{username}/{password}"
+            q_suffix = f"?quality={quality}" if quality else ""
+            return RedirectResponse(url=f"{base_url}/live/{auth_path}/{s_id}.m3u8{q_suffix}", status_code=302)
+        try:
+            master_text, final_url, _ = await live_vod_proxy.get_master_and_tracks(vod_idec, vod_fallback_url)
+            rewritten = live_vod_proxy.build_live_vod_master_playlist(
+                master_text=master_text,
+                source_url=final_url,
+                base_url=base_url,
+                ch_code=ch_code,
+                idec=vod_idec,
+                starts_at=stream_data.get("vod_starts_at"),
+                quality=quality,
+                has_subtitles=bool(stream_data.get("vod_subtitles")),
+            )
+            logger.info(f"Live VOD HbbTV fallback aktivní pro {ch['name']} (IDEC: {vod_idec})")
+            return Response(
+                content=rewritten,
+                media_type="application/vnd.apple.mpegurl",
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                }
+            )
+        except Exception as e:
+            logger.warning(f"Live VOD fallback selhal pro {ch_code} ({vod_idec}), vracím live edge: {e}")
 
     # Pro HLS živé streamy dynamicky přepíšeme master playlist tak, aby obsahoval FHD (1080p)
     # jako výchozí / jedinou variantu streamu (zabrání počátečnímu přehrávání v nízkém rozlišení).
     if stream_filename.endswith(".m3u8"):
-        quality = request.query_params.get("quality")
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
                 resp = await client.get(stream_url)
                 if resp.status_code == 200:
-                    lines = [l.strip() for l in resp.text.splitlines() if l.strip()]
-                    headers = []
-                    audios = []
-                    subtitles = []
-                    variants = []
-                    i = 0
-                    while i < len(lines):
-                        line = lines[i]
-                        if line.startswith("#EXTM3U") or line.startswith("#EXT-X-VERSION") or line.startswith("#EXT-X-INDEPENDENT"):
-                            headers.append(line)
-                            i += 1
-                        elif line.startswith("#EXT-X-MEDIA:TYPE=AUDIO"):
-                            audios.append(line)
-                            i += 1
-                        elif line.startswith("#EXT-X-MEDIA:TYPE=SUBTITLES"):
-                            subtitles.append(line)
-                            i += 1
-                        elif line.startswith("#EXT-X-STREAM-INF:"):
-                            inf_line = line
-                            uri_line = lines[i+1] if i + 1 < len(lines) else ""
-                            i += 2
-                            bw_match = re.search(r"BANDWIDTH=(\d+)", inf_line)
-                            bw = int(bw_match.group(1)) if bw_match else 0
-                            res_match = re.search(r'RESOLUTION="?(\d+x\d+)"?', inf_line)
-                            res = res_match.group(1) if res_match else ""
-                            variants.append((inf_line, uri_line, bw, res))
-                        else:
-                            i += 1
-
-                    variants.sort(key=lambda x: x[2], reverse=True)
-
-                    if quality == "all":
-                        selected = variants
-                    elif quality == "720p":
-                        selected = [v for v in variants if "1280x720" in v[3] or (2500000 <= v[2] <= 4500000)]
-                    elif quality in ["576p", "540p"]:
-                        selected = [v for v in variants if (1500000 <= v[2] <= 2500000)]
-                    else:
-                        selected = [v for v in variants if "1920x1080" in v[3] or v[2] >= 5000000]
-
-                    if not selected:
-                        selected = variants[:1]
+                    parsed = live_vod_proxy.parse_master_playlist(resp.text, str(resp.url))
+                    selected = live_vod_proxy.select_variants(parsed["variants"], quality=quality)
+                    filtered_audios = live_vod_proxy.filter_audio_for_variants(parsed["audios"], selected)
 
                     out_lines = []
-                    out_lines.extend(headers)
-                    out_lines.extend(audios)
-                    out_lines.extend(subtitles)
+                    out_lines.extend(parsed["headers"])
+                    out_lines.extend(a["line"] for a in filtered_audios)
+                    out_lines.extend(s["line"] for s in parsed["subtitles"])
                     for inf, uri, _, _ in selected:
                         out_lines.append(inf)
                         out_lines.append(uri)
@@ -802,7 +799,7 @@ async def live_stream(
                         headers={
                             "Access-Control-Allow-Origin": "*",
                             "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-                            "Cache-Control": "public, max-age=60"
+                            "Cache-Control": "no-cache, max-age=5"
                         }
                     )
         except Exception as e:

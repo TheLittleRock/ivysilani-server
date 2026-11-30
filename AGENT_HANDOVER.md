@@ -8,7 +8,7 @@
 
 ## 1. Základní informace a stav projektu
 
-- **Verze projektu:** `2.3.4` (definována v `app/version.py`)
+- **Verze projektu:** `2.3.5` (definována v `app/version.py`)
 - **Stav:** Plně funkční a nasazeno v produkci
 - **Repozitář:** `https://github.com/TheLittleRock/ivysilani-server.git` (větev `main`)
 - **Lokální cesta:** `/home/ubuntu_laptop/Python/IVysilani`
@@ -71,11 +71,12 @@ flowchart TD
 ### A. Obcházení DRM, Live TV a HbbTV Fallback Pipeline (`app/services/ct_service.py`, `app/services/drm_proxy.py`)
 Česká televize u prémiových pořadů a vybraných živých streamů (např. *StarDance*, filmy vyžadující licenční ochranu) vynucuje Widevine DRM (`encryption == "wv"` nebo `drmOnly=true`).
 - **VOD Pořady:** Server se nejprve pokusí získat unencrypted HbbTV 1080p stream přes HbbTV rozhraní ČT (`type=hbbtv`). Pokud není k dispozici, generuje virtuální lokální DASH MPD manifest patchovaný s PSSH a KID boxy přes `drm_proxy`.
-- **Živé vysílání (Live TV HLS vs DASH Widevine):**
+- **Živé vysílání (Live TV HLS vs DASH Widevine vs Live-Synced HbbTV VOD Fallback):**
   - Běžné živé vysílání na `/live/{token}/{id}.m3u8` využívá nativní živou HLS hranu ČT (`contentType=live&origin=hbbtv`). Původní náhrada za 4hodinový timeshift playlist (`duration=14400`) byla odstraněna, protože obsahovala historické segmenty s DRM varovnou obrazovkou.
-  - Pro pořady, které vyžadují DRM, a pro přehrávače s podporou Widevine (např. Stremio, StreamCube s DRM) server podporuje endpoint `/live/{token}/{id}.mpd`. V takovém případě vytvoří dynamickou live DRM relaci v `drm_session_manager` a proxy manifest `/api/drm/{session_id}/manifest.mpd` s automatickou rotací KID boxů.
+  - Pokud na stanici běží pořad s aktivním DRM (na veřejném live HLS feedu ČT vysílá statickou červenou hlášku) a pořad má dostupný nešifrovaný 1080p HbbTV VOD stream, server přes `app/services/live_vod.py` a `/api/live-vod/{ch_code}/{idec}/{track_id}.m3u8` automaticky servíruje živě synchronizovaný sliding-window HLS stream (odpovídající aktuálnímu času od `startsAt` s WebVTT titulky) pro IPTV klienty bez podpory Widevine. Pořady bez VOD práv na HbbTV zůstávají v live vysílání dostupné výhradně přes Widevine DASH (`.mpd`).
+  - Pro pořady, které vyžadují DRM, a pro přehrávače s podporou Widevine (např. Stremio, externí přehrávače s DRM) server podporuje endpoint `/live/{token}/{id}.mpd`. V takovém případě vytvoří dynamickou live DRM relaci v `drm_session_manager` a proxy manifest `/api/drm/{session_id}/manifest.mpd` s automatickou rotací KID boxů.
   - Endpoint `/stream/live/{channel_id}` automaticky detekuje playabilitu aktuálního pořadu a volitelně servíruje DASH Widevine relaci nebo přímý HLS stream.
-  - **Live TV Pre-warmer & Keep-Alive:** Asynchronní smyčka v `main.py` každých 45 sekund přednačítá a udržuje čerstvé CDN tokeny pro hlavní stanice (`CH_1`, `CH_2`, `CH_24`, `CH_4`, `CH_5`, `CH_6`), což snižuje latenci přepínání programů v IPTV přehrávačích pod 10 ms.
+  - **Live TV Pre-warmer & Keep-Alive:** Asynchronní smyčka v `main.py` každých 45 sekund přednačítá a udržuje čerstvé CDN tokeny a živé EPG pro hlavní stanice (`CH_1`, `CH_2`, `CH_24`, `CH_4`, `CH_5`, `CH_6`), což snižuje latenci přepínání programů v IPTV přehrávačích pod 10 ms.
 
 ### B. EPG & Timeshift / Catch-up Scraper (`app/services/epg_service.py`, `app/api/xtream.py`)
 - Scraper pravidelně stahuje kompletní TV program pro všech 14 stanic z `ceskatelevize.cz` v okně 14 dní (dnes ± 7 dní).

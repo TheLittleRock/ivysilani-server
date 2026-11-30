@@ -281,6 +281,15 @@ def parse_periodical_date(title: str, idec: str = "", dt_str: str = "") -> Tuple
 
     return year, yday, f"{day}. {month}. {year}"
 
+def _parse_iso_ts(dt_str: Optional[str]) -> Optional[float]:
+    if not dt_str:
+        return None
+    try:
+        return datetime.fromisoformat(dt_str.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
 class CTService:
     def __init__(self):
         self._headers = {
@@ -313,10 +322,15 @@ class CTService:
     async def resolve_live_stream(self, ch_key: str, allow_drm: bool = True) -> Optional[Dict[str, Any]]:
         """Získá aktuální manifest živého vysílání (čistý nešifrovaný 1080p HLS stream bez DRM hlášek, s volitelným DASH)."""
         norm_key = CHANNEL_KEY_MAP.get(ch_key.lower(), ch_key)
+        now_ts = time.time()
         cached = self._cache.get(f"live_{norm_key}")
-        if cached and cached["expiry"] > time.time():
-            raw = cached["raw"]
-        else:
+        raw = None
+        if cached and cached["expiry"] > now_ts:
+            cached_end = cached["raw"].get("current_ends_at")
+            if not cached_end or now_ts < cached_end:
+                raw = cached["raw"]
+
+        if raw is None:
             # 1. HbbTV profil - poskytuje neblokovaný, nešifrovaný 1080p HLS stream
             hbbtv_url = f"https://api.ceskatelevize.cz/video/v1/playlist-live/v1/stream-data/channel/{norm_key}?streamType=hls&origin=hbbtv&canPlayDrm=false"
             # 2. DASH Widevine stream pro prohlížeč/Shaka
@@ -339,12 +353,19 @@ class CTService:
 
                     # Dynamické zjištění, zda právě vysílaný pořad na stanici reálně vyžaduje DRM licenci
                     is_drm = False
+                    current_idec = None
+                    current_starts_at = None
+                    current_ends_at = None
+                    current_title = ""
                     try:
                         live_epg = await self.get_live_epg_now()
-                        curr_prog = live_epg.get(norm_key, {}).get("current", {})
-                        idec = curr_prog.get("idec")
-                        if idec:
-                            chk_url = f"https://api.ceskatelevize.cz/video/v1/playlist-vod/v1/stream-data/media/external/{idec}?canPlayDrm=false&quality=web&streamType=hls&origin=ivysilani"
+                        curr_prog = live_epg.get(norm_key, {}).get("current") or {}
+                        current_idec = curr_prog.get("idec")
+                        current_starts_at = _parse_iso_ts(curr_prog.get("startsAt"))
+                        current_ends_at = _parse_iso_ts(curr_prog.get("endsAt"))
+                        current_title = curr_prog.get("title") or ""
+                        if current_idec:
+                            chk_url = f"https://api.ceskatelevize.cz/video/v1/playlist-vod/v1/stream-data/media/external/{current_idec}?canPlayDrm=false&quality=web&streamType=hls&origin=ivysilani"
                             chk_resp = await client.get(chk_url)
                             if chk_resp.status_code == 403:
                                 is_drm = True
@@ -358,6 +379,10 @@ class CTService:
                         "dash_main": dash_main,
                         "timeshift_url": timeshift_url,
                         "is_drm": is_drm,
+                        "current_idec": current_idec,
+                        "current_starts_at": current_starts_at,
+                        "current_ends_at": current_ends_at,
+                        "current_title": current_title,
                         "qualities": hls_data.get("availableQualities") or dash_data.get("availableQualities", []),
                         "audio_tracks": hls_data.get("audioTracks") or dash_data.get("audioTracks", []),
                         "subtitles": self._extract_subtitles(hls_data.get("subtitles") or dash_data.get("subtitles", []))
@@ -379,6 +404,21 @@ class CTService:
         # s okamžitým startem a nulovou latencí. Timeshift URL slouží pouze jako nouzový fallback.
         effective_hls = hls_main or timeshift_url
 
+        # Pokud právě běží DRM pořad a klient nepodporuje DRM (HLS přehrávače),
+        # ověříme, zda ČT nabízí nešifrovaný HbbTV VOD stream pro aktuálně vysílaný IDEC.
+        vod_fallback_url = None
+        vod_fallback_idec = None
+        vod_subtitles = []
+        if not allow_drm and is_drm and raw.get("current_idec"):
+            try:
+                vod_data = await self.resolve_vod_stream(raw["current_idec"], allow_drm=False)
+                if vod_data and not vod_data.get("is_drm") and vod_data.get("hls_url"):
+                    vod_fallback_url = vod_data["hls_url"]
+                    vod_fallback_idec = raw["current_idec"]
+                    vod_subtitles = vod_data.get("subtitles", [])
+            except Exception as e:
+                logger.debug(f"VOD HbbTV fallback check for {norm_key} ({raw.get('current_idec')}) failed: {e}")
+
         if allow_drm and is_drm and dash_main:
             chosen_url = dash_main
             m_type = "mpd"
@@ -397,14 +437,29 @@ class CTService:
             "manifest_type": m_type,
             "qualities": raw["qualities"],
             "audio_tracks": raw["audio_tracks"],
-            "subtitles": raw["subtitles"]
+            "subtitles": raw["subtitles"],
+            "current_idec": raw.get("current_idec"),
+            "current_title": raw.get("current_title", ""),
+            "vod_fallback_url": vod_fallback_url,
+            "vod_fallback_idec": vod_fallback_idec,
+            "vod_starts_at": raw.get("current_starts_at"),
+            "vod_ends_at": raw.get("current_ends_at"),
+            "vod_subtitles": vod_subtitles,
         }
 
-    async def get_live_epg_now(self) -> Dict[str, Dict[str, Any]]:
+    async def get_live_epg_now(self, force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
         """Vrátí aktuální a následující pořad pro všechny živé stanice z ČT GraphQL."""
+        now_ts = time.time()
         cached = self._cache.get("live_epg_now")
-        if cached and cached["expiry"] > time.time():
-            return cached["data"]
+        if not force_refresh and cached and cached["expiry"] > now_ts:
+            stale = any(
+                (info.get("current") or {}).get("endsAt")
+                and (_parse_iso_ts(info["current"]["endsAt"]) or float("inf")) <= now_ts
+                for ch_k, info in cached["data"].items()
+                if ch_k in ("CH_1", "CH_2", "CH_24", "CH_4", "CH_5", "CH_6")
+            )
+            if not stale:
+                return cached["data"]
 
         url = "https://api.ceskatelevize.cz/graphql/"
         params = {"client": "iVysilaniWeb", "version": "1.131.1", "use-new-playability": "true"}
@@ -463,7 +518,7 @@ class CTService:
                                 "current": item.get("current"),
                                 "next": item.get("next")
                             }
-                    self._cache["live_epg_now"] = {"data": result, "expiry": time.time() + 60}
+                    self._cache["live_epg_now"] = {"data": result, "expiry": time.time() + 45}
         except Exception as e:
             logger.warning(f"Error fetching live EPG: {e}")
 
@@ -475,7 +530,9 @@ class CTService:
         """
         if channels is None:
             channels = ["CH_1", "CH_2", "CH_24", "CH_4", "CH_5", "CH_6"]
-        
+
+        await self.get_live_epg_now(force_refresh=True)
+
         status = {}
         for ch in channels:
             try:
@@ -495,7 +552,6 @@ class CTService:
         logger.info("Spuštěn Live TV Pre-warmer & Keep-Alive pro hlavní stanice (ČT1, ČT2, ČT24, ČT sport)...")
         while True:
             try:
-                await self.get_live_epg_now()
                 await self.prewarm_live_streams()
             except asyncio.CancelledError:
                 logger.info("Live TV Pre-warmer byl ukončen.")

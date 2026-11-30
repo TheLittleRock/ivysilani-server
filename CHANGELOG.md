@@ -6,6 +6,18 @@ Formát vychází z [Keep a Changelog](https://keepachangelog.com/cs/1.0.0/) a p
 
 ---
 
+## [2.3.5] - 2026-11-30
+
+### Opraveno (Fixed)
+- **Live TV DRM fallback přes živě synchronizovaný HbbTV VOD stream:**
+  - Opraveno přehrávání živých pořadů s DRM omezením v IPTV klientech bez podpory Widevine (např. *Všechny velké a malé bytosti VI*, dokumenty a filmy dostupné na iVysílání). Na veřejném HLS live feedu (`canPlayDrm=false`) ČT během těchto pořadů vysílá statickou obrazovku *„Pořad nelze přehrát v tomto prohlížeči. Použijte prohlížeč s podporou DRM“*.
+  - `CTService.resolve_live_stream` při `is_drm=True` a `allow_drm=False` automaticky ověří dostupnost nešifrovaného 1080p HbbTV VOD streamu pro aktuálně vysílaný `idec`.
+  - Přidána služba `app/services/live_vod.py` a endpoint `/api/live-vod/{ch_code}/{idec}/{track_id}.m3u8`, který z VOD HLS playlistu generuje klouzavé živé okno (`EXT-X-MEDIA-SEQUENCE` synchronizované podle času `startsAt`), správně filtruje audio skupiny pro vybranou kvalitu, zachovává WebVTT titulky a převádí i `.ts` požadavky na `.m3u8` fallback.
+  - Zkrácena cache `get_live_epg_now` na 45 s s automatickou invalidací při uplynutí `endsAt` běžícího pořadu; `run_live_prewarmer` nyní obnovuje živé EPG v každém cyklu.
+  - Zkrácena hlavička `Cache-Control` pro živé master playlisty v `/live/{token}/{stream_filename}` na `no-cache, max-age=5`, aby klienti neuchovávali starou variantu při přechodu pořadů.
+
+---
+
 ## [2.3.4] - 2026-11-23
 
 ### Přidáno (Added)
