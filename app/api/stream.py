@@ -427,3 +427,38 @@ async def get_live_vod_media_playlist(
             "Cache-Control": "no-cache, no-store, must-revalidate",
         },
     )
+
+
+@router.api_route("/timeshift-proxy/{ch_code}/{track_id}.m3u8", methods=["GET", "HEAD"])
+async def get_timeshift_media_playlist(
+    ch_code: str,
+    track_id: str,
+    start: int = Query(...),
+    duration: int = Query(3600)
+):
+    """Vrací timeshift / start-over media playlist oříznutý od zadaného start timestampu."""
+    try:
+        media_text, final_url = await live_vod_proxy.get_timeshift_media_playlist(
+            ch_code, track_id, ct_service.resolve_live_stream
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Timeshift track not found")
+    except Exception as e:
+        logger.warning(f"Timeshift proxy error for {ch_code}/{track_id}: {e}")
+        raise HTTPException(status_code=502, detail="Timeshift proxy error")
+
+    sliced = live_vod_proxy.slice_timeshift_playlist(
+        media_text=media_text,
+        media_url=final_url,
+        start_ts=start,
+        duration=duration,
+    )
+    return Response(
+        content=sliced,
+        media_type="application/vnd.apple.mpegurl",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+    )

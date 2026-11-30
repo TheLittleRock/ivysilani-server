@@ -419,8 +419,8 @@
             // Pokud VOD není dostupný, použijeme timeshift
             if (!streamUrl && startTs && endTs) {
                 const duration = Math.max(60, endTs - startTs);
-                const chNum = currentChannelId.replace('CH_', '');
-                streamUrl = `/streaming/timeshift.php?stream=${chNum}&start=${startTs}&duration=${duration}`;
+                const userToken = "{{ user.user_token or 'active' }}";
+                streamUrl = `/streaming/timeshift.php?token=${encodeURIComponent(userToken)}&stream=${encodeURIComponent(currentChannelId)}&start=${startTs}&duration=${duration}`;
             }
 
             if (!streamUrl) {
@@ -466,7 +466,7 @@
         container.innerHTML = '';
 
         const now = new Date();
-        for (let i = -7; i <= 2; i++) {
+        for (let i = -14; i <= 2; i++) {
             const d = new Date();
             d.setDate(now.getDate() + i);
             const dateStr = getFormattedDate(d);
@@ -538,11 +538,17 @@
 
                 let actionHtml = '';
                 if (p.is_live) {
+                    const startOverBtn = p.can_catchup ? `
+                            <button onclick="playCatchup('${p.idec || ''}', '${(p.title || '').replace(/'/g, "\\'")}', ${p.start_ts}, ${p.end_ts})" class="px-2.5 py-1 text-xs bg-blue-600/90 hover:bg-blue-500 text-white rounded-lg font-medium transition shadow flex items-center space-x-1">
+                                <i class="fa-solid fa-rotate-left text-[10px]"></i>
+                                <span>Od začátku</span>
+                            </button>` : '';
                     actionHtml = `
                         <div class="flex items-center space-x-2 shrink-0">
                             <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-600 text-white animate-pulse">
                                 <i class="fa-solid fa-circle text-[5px] mr-1"></i> PRÁVĚ BĚŽÍ
                             </span>
+                            ${startOverBtn}
                             <button onclick="backToLive()" class="px-2.5 py-1 text-xs bg-red-600/80 hover:bg-red-600 text-white rounded-lg font-medium transition shadow">
                                 Sledovat živě
                             </button>

@@ -678,6 +678,72 @@ def parse_catchup_timestamp(raw_time: Optional[str]) -> Optional[int]:
 
 # --- Streamovací Endpointy ---
 
+async def _resolve_catchup_response(
+    request: Request,
+    ch_code: str,
+    ch: dict,
+    ts: Optional[int],
+    dur_secs: int = 3600,
+    quality: Optional[str] = None,
+    require_timeshift: bool = False,
+):
+    """Společný resolver pro catch-up i start-over běžícího pořadu (VOD -> Timeshift Proxy)."""
+    base_url = get_base_url(request)
+
+    if ts:
+        prog = crud.get_epg_programme_by_time(ch["epg_id"], ts)
+        if prog and prog.get("idec"):
+            try:
+                vod = await ct_service.resolve_vod_stream(prog["idec"], allow_drm=False)
+                if vod and not vod.get("is_drm") and vod.get("hls_url"):
+                    logger.info(f"Catchup VOD shoda pro {ch['name']}: {prog['title']} (IDEC: {prog['idec']})")
+                    return RedirectResponse(url=f"{base_url}/api/hls/master/{prog['idec']}.m3u8?quality=1080p", status_code=302)
+            except Exception as e:
+                logger.debug(f"Catchup VOD check failed for {prog['idec']}: {e}")
+
+            if prog.get("end_ts") and prog.get("start_ts"):
+                dur_secs = max(dur_secs, int(prog["end_ts"]) - int(prog["start_ts"]))
+
+    stream_data = await ct_service.resolve_live_stream(ch_code, allow_drm=False)
+    if not stream_data:
+        raise HTTPException(status_code=503, detail="Unable to resolve stream")
+
+    timeshift_url = stream_data.get("timeshift_url")
+    if ts and timeshift_url:
+        try:
+            master_text, final_url, _ = await live_vod_proxy.get_timeshift_master_and_tracks(ch_code, timeshift_url)
+            rewritten = live_vod_proxy.build_timeshift_master_playlist(
+                master_text=master_text,
+                source_url=final_url,
+                base_url=base_url,
+                ch_code=ch_code,
+                start_ts=ts,
+                duration=dur_secs,
+                quality=quality,
+            )
+            logger.info(f"Timeshift proxy aktivní pro {ch['name']} od {ts} (délka {dur_secs}s)")
+            return Response(
+                content=rewritten,
+                media_type="application/vnd.apple.mpegurl",
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                },
+            )
+        except Exception as e:
+            logger.warning(f"Timeshift proxy selhalo pro {ch_code}: {e}")
+
+    if require_timeshift and not timeshift_url:
+        raise HTTPException(status_code=503, detail="Timeshift stream not available")
+
+    fallback_url = timeshift_url or stream_data.get("hls_url") or stream_data["url"]
+    if ts and timeshift_url:
+        join_char = "&" if "?" in fallback_url else "?"
+        fallback_url += f"{join_char}start={ts}&duration={dur_secs}"
+    return RedirectResponse(url=fallback_url, status_code=302)
+
+
 @router.api_route("/live/{token}/{stream_filename}", methods=["GET", "HEAD"])
 @router.api_route("/live/{username}/{password}/{stream_filename}", methods=["GET", "HEAD"])
 async def live_stream(
@@ -717,20 +783,14 @@ async def live_stream(
     req_time = request.query_params.get("utc") or request.query_params.get("start") or request.query_params.get("lutc")
     ts = parse_catchup_timestamp(req_time)
     if ts:
-        prog = crud.get_epg_programme_by_time(ch["epg_id"], ts)
-        if prog and prog.get("idec"):
-            logger.info(f"Catchup v /live nalezen pro {ch['name']}: {prog['title']} (IDEC: {prog['idec']})")
-            forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-            forwarded_host = request.headers.get("x-forwarded-host", request.headers.get("host", f"127.0.0.1:{settings.PORT}"))
-            base_url = f"{forwarded_proto}://{forwarded_host}"
-            return RedirectResponse(url=f"{base_url}/api/hls/master/{prog['idec']}.m3u8?quality=1080p", status_code=302)
-
-        # Fallback na ČT unencrypted HbbTV timeshift stream
-        stream_data = await ct_service.resolve_live_stream(ch_code, allow_drm=False)
-        if stream_data and stream_data.get("timeshift_url"):
-            ts_url = stream_data["timeshift_url"]
-            join_char = "&" if "?" in ts_url else "?"
-            return RedirectResponse(url=f"{ts_url}{join_char}start={ts}&duration=3600", status_code=302)
+        return await _resolve_catchup_response(
+            request=request,
+            ch_code=ch_code,
+            ch=ch,
+            ts=ts,
+            dur_secs=3600,
+            quality=request.query_params.get("quality"),
+        )
 
     stream_data = await ct_service.resolve_live_stream(ch_code, allow_drm=False)
     if not stream_data or not (stream_data.get("hls_url") or stream_data.get("url")):
@@ -849,27 +909,14 @@ async def timeshift_stream(
         except Exception:
             dur_secs = 3600
 
-    forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    forwarded_host = request.headers.get("x-forwarded-host", request.headers.get("host", f"127.0.0.1:{settings.PORT}"))
-    base_url = f"{forwarded_proto}://{forwarded_host}"
-
-    if ts:
-        prog = crud.get_epg_programme_by_time(ch["epg_id"], ts)
-        if prog and prog.get("idec"):
-            logger.info(f"Catchup Timeshift nalezen pro {ch['name']}: {prog['title']} (IDEC: {prog['idec']})")
-            return RedirectResponse(url=f"{base_url}/api/hls/master/{prog['idec']}.m3u8?quality=1080p", status_code=302)
-
-    # Fallback na ČT živý / timeshift HLS stream
-    stream_data = await ct_service.resolve_live_stream(ch_code, allow_drm=False)
-    if not stream_data:
-        raise HTTPException(status_code=503, detail="Unable to resolve stream")
-
-    stream_url = stream_data.get("timeshift_url") or stream_data.get("hls_url") or stream_data["url"]
-    if ts and "timeshift" in stream_url:
-        join_char = "&" if "?" in stream_url else "?"
-        stream_url += f"{join_char}start={ts}&duration={dur_secs}"
-
-    return RedirectResponse(url=stream_url, status_code=302)
+    return await _resolve_catchup_response(
+        request=request,
+        ch_code=ch_code,
+        ch=ch,
+        ts=ts,
+        dur_secs=dur_secs,
+        quality=request.query_params.get("quality"),
+    )
 
 @router.api_route("/timeshift/{username}/{password}/{duration}/{start}/{stream_filename}", methods=["GET", "HEAD"])
 @router.api_route("/timeshift/{token}/{duration}/{start}/{stream_filename}", methods=["GET", "HEAD"])
@@ -908,24 +955,15 @@ async def timeshift_direct_stream(
     except Exception:
         dur_secs = 3600
 
-    forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    forwarded_host = request.headers.get("x-forwarded-host", request.headers.get("host", f"127.0.0.1:{settings.PORT}"))
-    base_url = f"{forwarded_proto}://{forwarded_host}"
-
-    # 1. Look up EPG programme by time for VOD playback
-    prog = crud.get_epg_programme_by_time(ch["epg_id"], ts)
-    if prog and prog.get("idec"):
-        logger.info(f"Timeshift direct VOD match found for {ch['name']}: {prog['title']} (IDEC: {prog['idec']})")
-        return RedirectResponse(url=f"{base_url}/api/hls/master/{prog['idec']}.m3u8?quality=1080p", status_code=302)
-
-    # 2. Fallback na ČT unencrypted HbbTV timeshift stream
-    stream_data = await ct_service.resolve_live_stream(ch_code, allow_drm=False)
-    if not stream_data or not stream_data.get("timeshift_url"):
-        raise HTTPException(status_code=503, detail="Timeshift stream not available")
-
-    ts_url = stream_data["timeshift_url"]
-    join_char = "&" if "?" in ts_url else "?"
-    return RedirectResponse(url=f"{ts_url}{join_char}start={ts}&duration={dur_secs}", status_code=302)
+    return await _resolve_catchup_response(
+        request=request,
+        ch_code=ch_code,
+        ch=ch,
+        ts=ts,
+        dur_secs=dur_secs,
+        quality=request.query_params.get("quality"),
+        require_timeshift=True,
+    )
 
 @router.api_route("/movie/{token}/{stream_filename}", methods=["GET", "HEAD"])
 @router.api_route("/series/{token}/{stream_filename}", methods=["GET", "HEAD"])

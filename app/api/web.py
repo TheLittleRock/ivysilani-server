@@ -103,8 +103,8 @@ async def get_channel_schedule(channel_id: str, date: Optional[str] = Query(None
         is_live = start_ts <= current_ts < end_ts
         is_past = end_ts <= current_ts
         idec = p.get("idec", "")
-        # Catch-up je možný, pokud pořad již začal a má IDEC nebo je v timeshift okně (7 dní)
-        can_catchup = (start_ts <= current_ts) and (bool(idec) or (current_ts - start_ts < 7 * 86400))
+        # Catch-up je možný, pokud pořad již začal a má IDEC nebo je v 14denním okně
+        can_catchup = (start_ts <= current_ts) and (bool(idec) or (current_ts - start_ts < 14 * 86400))
 
         items.append({
             "id": p.get("id"),

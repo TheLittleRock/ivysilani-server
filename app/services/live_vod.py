@@ -10,18 +10,26 @@ import httpx
 logger = logging.getLogger("live_vod")
 
 
-class LiveVodProxyService:
-    """Spravuje živě synchronizovaný (sliding-window) HLS fallback z HbbTV VOD streamů.
+def _parse_pdt_ts(pdt_val: str) -> Optional[float]:
+    try:
+        return datetime.fromisoformat(pdt_val.strip().replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
 
-    Používá se v případech, kdy ČT na veřejném HLS live streamu vysílá statickou
-    DRM varovnou obrazovku, ale aktuálně běžící pořad má dostupný nešifrovaný
-    1080p HbbTV VOD stream.
+
+class LiveVodProxyService:
+    """Spravuje živě synchronizovaný HLS fallback z HbbTV VOD a start-over timeshift proxy.
+
+    1) Pro živé vysílání DRM pořadů bez Widevine na klientovi servíruje sliding-window
+       HLS playlist z nešifrovaného HbbTV VOD streamu.
+    2) Pro catch-up / start-over běžících pořadů bez VOD (např. živé zprávy, sport)
+       vyřezává z 3hodinového ČT timeshift bufferu přesný rozsah od start_ts (RFC 8216 EVENT).
     """
 
     def __init__(self):
-        # Cache master playlistu pro idec: {idec: {"text": str, "url": str, "tracks": dict, "expiry": float}}
+        # Cache master playlistu: {cache_key: {"text": str, "url": str, "tracks": dict, "expiry": float}}
         self._master_cache: Dict[str, Dict[str, Any]] = {}
-        # Cache media playlistu pro (idec, track_id): {"text": str, "url": str, "expiry": float}
+        # Cache media playlistu: {(cache_key, track_id): {"text": str, "url": str, "expiry": float}}
         self._media_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     @staticmethod
@@ -50,7 +58,14 @@ class LiveVodProxyService:
                 })
                 i += 1
             elif line.startswith("#EXT-X-MEDIA:TYPE=SUBTITLES"):
-                subtitles.append({"line": line})
+                grp_m = re.search(r'GROUP-ID="([^"]+)"', line)
+                uri_m = re.search(r'URI="([^"]+)"', line)
+                subtitles.append({
+                    "line": line,
+                    "group_id": grp_m.group(1) if grp_m else None,
+                    "uri": urljoin(source_url, uri_m.group(1)) if uri_m else None,
+                    "idx": len(subtitles),
+                })
                 i += 1
             elif line.startswith("#EXT-X-STREAM-INF:"):
                 inf_line = line
@@ -107,38 +122,55 @@ class LiveVodProxyService:
             return []
         return [a for a in audios if a.get("group_id") in needed_groups]
 
-    def _register_tracks_from_parsed(self, idec: str, parsed: Dict[str, Any], master_text: str, final_url: str) -> Dict[str, str]:
+    def _register_tracks_from_parsed(
+        self,
+        cache_key: str,
+        parsed: Dict[str, Any],
+        master_text: str,
+        final_url: str,
+        ttl: int = 600
+    ) -> Dict[str, str]:
         tracks: Dict[str, str] = {}
         for idx, (_, abs_uri, _, _) in enumerate(parsed["variants"]):
             tracks[f"v{idx}"] = abs_uri
         for a in parsed["audios"]:
             if a.get("uri"):
                 tracks[f"a{a['idx']}"] = a["uri"]
+        for s in parsed["subtitles"]:
+            if s.get("uri"):
+                tracks[f"s{s['idx']}"] = s["uri"]
 
-        self._master_cache[idec] = {
+        self._master_cache[cache_key] = {
             "text": master_text,
             "url": final_url,
             "tracks": tracks,
-            "expiry": time.time() + 600,
+            "expiry": time.time() + ttl,
         }
         return tracks
 
-    async def get_master_and_tracks(self, idec: str, vod_master_url: str) -> Tuple[str, str, Dict[str, str]]:
-        """Stáhne (nebo načte z cache) VOD master playlist a vrátí mapu track_id -> CDN URL."""
+    async def _fetch_master_cached(self, cache_key: str, master_url: str, ttl: int = 600) -> Tuple[str, str, Dict[str, str]]:
         now_ts = time.time()
-        cached = self._master_cache.get(idec)
+        cached = self._master_cache.get(cache_key)
         if cached and cached["expiry"] > now_ts:
             return cached["text"], cached["url"], cached["tracks"]
 
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            resp = await client.get(vod_master_url)
+            resp = await client.get(master_url)
             resp.raise_for_status()
             master_text = resp.text
             final_url = str(resp.url)
 
         parsed = self.parse_master_playlist(master_text, final_url)
-        tracks = self._register_tracks_from_parsed(idec, parsed, master_text, final_url)
+        tracks = self._register_tracks_from_parsed(cache_key, parsed, master_text, final_url, ttl=ttl)
         return master_text, final_url, tracks
+
+    async def get_master_and_tracks(self, idec: str, vod_master_url: str) -> Tuple[str, str, Dict[str, str]]:
+        """Stáhne (nebo načte z cache) VOD master playlist a vrátí mapu track_id -> CDN URL."""
+        return await self._fetch_master_cached(f"vod:{idec}", vod_master_url, ttl=600)
+
+    async def get_timeshift_master_and_tracks(self, ch_code: str, timeshift_url: str) -> Tuple[str, str, Dict[str, str]]:
+        """Stáhne (nebo načte z cache) ČT timeshift master playlist a vrátí mapu track_id -> CDN URL."""
+        return await self._fetch_master_cached(f"ts:{ch_code}", timeshift_url, ttl=120)
 
     def build_live_vod_master_playlist(
         self,
@@ -153,7 +185,7 @@ class LiveVodProxyService:
     ) -> str:
         """Sestaví přepsaný master playlist ukazující na lokální live-synced media playlisty."""
         parsed = self.parse_master_playlist(master_text, source_url)
-        self._register_tracks_from_parsed(idec, parsed, master_text, source_url)
+        self._register_tracks_from_parsed(f"vod:{idec}", parsed, master_text, source_url, ttl=600)
 
         selected = self.select_variants(parsed["variants"], quality=quality)
         filtered_audios = self.filter_audio_for_variants(parsed["audios"], selected)
@@ -193,38 +225,84 @@ class LiveVodProxyService:
 
         return "\n".join(out_lines)
 
-    async def get_media_playlist(self, idec: str, track_id: str, resolve_vod_fn) -> Tuple[str, str]:
-        """Vrátí původní VOD media playlist pro track_id (s automatickou obnovou CDN tokenu)."""
+    def build_timeshift_master_playlist(
+        self,
+        master_text: str,
+        source_url: str,
+        base_url: str,
+        ch_code: str,
+        start_ts: int,
+        duration: int,
+        quality: Optional[str] = None
+    ) -> str:
+        """Sestaví přepsaný timeshift master playlist ukazující na lokální oříznutý timeshift proxy."""
+        parsed = self.parse_master_playlist(master_text, source_url)
+        self._register_tracks_from_parsed(f"ts:{ch_code}", parsed, master_text, source_url, ttl=120)
+
+        selected = self.select_variants(parsed["variants"], quality=quality)
+        filtered_audios = self.filter_audio_for_variants(parsed["audios"], selected)
+
+        qs = f"?start={int(start_ts)}&duration={int(duration)}"
+        var_idx_by_uri = {uri: idx for idx, (_, uri, _, _) in enumerate(parsed["variants"])}
+
+        out_lines: List[str] = []
+        out_lines.extend(parsed["headers"] or ["#EXTM3U", "#EXT-X-VERSION:4"])
+
+        for a in filtered_audios:
+            line = a["line"]
+            if a.get("uri"):
+                proxy_audio_uri = f"{base_url}/api/timeshift-proxy/{ch_code}/a{a['idx']}.m3u8{qs}"
+                line = re.sub(r'URI="[^"]+"', f'URI="{proxy_audio_uri}"', line)
+            out_lines.append(line)
+
+        for s in parsed["subtitles"]:
+            line = s["line"]
+            if s.get("uri"):
+                proxy_sub_uri = f"{base_url}/api/timeshift-proxy/{ch_code}/s{s['idx']}.m3u8{qs}"
+                line = re.sub(r'URI="[^"]+"', f'URI="{proxy_sub_uri}"', line)
+            out_lines.append(line)
+
+        for inf_line, abs_uri, _, _ in selected:
+            v_idx = var_idx_by_uri.get(abs_uri, 0)
+            proxy_var_uri = f"{base_url}/api/timeshift-proxy/{ch_code}/v{v_idx}.m3u8{qs}"
+            out_lines.append(inf_line)
+            out_lines.append(proxy_var_uri)
+
+        return "\n".join(out_lines)
+
+    async def _fetch_media_cached(
+        self,
+        master_key: str,
+        track_id: str,
+        resolve_master_url_fn,
+        media_ttl: int,
+        master_ttl: int
+    ) -> Tuple[str, str]:
         now_ts = time.time()
-        cache_key = (idec, track_id)
+        cache_key = (master_key, track_id)
         cached = self._media_cache.get(cache_key)
         if cached and cached["expiry"] > now_ts:
             return cached["text"], cached["url"]
 
-        master_cached = self._master_cache.get(idec)
+        master_cached = self._master_cache.get(master_key)
         track_url = None
         if master_cached and master_cached["expiry"] > now_ts:
             track_url = master_cached["tracks"].get(track_id)
 
         if not track_url:
-            vod_data = await resolve_vod_fn(idec, allow_drm=False)
-            if not vod_data or not vod_data.get("hls_url"):
-                raise ValueError(f"VOD stream unavailable for {idec}")
-            self._master_cache.pop(idec, None)
-            _, _, tracks = await self.get_master_and_tracks(idec, vod_data["hls_url"])
+            master_url = await resolve_master_url_fn()
+            self._master_cache.pop(master_key, None)
+            _, _, tracks = await self._fetch_master_cached(master_key, master_url, ttl=master_ttl)
             track_url = tracks.get(track_id)
             if not track_url:
-                raise KeyError(f"Track {track_id} not found for {idec}")
+                raise KeyError(f"Track {track_id} not found for {master_key}")
 
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
             resp = await client.get(track_url)
             if resp.status_code in (401, 403, 404, 410):
-                # CDN token mohl expirovat – obnovíme master i track URL
-                vod_data = await resolve_vod_fn(idec, allow_drm=False)
-                if not vod_data or not vod_data.get("hls_url"):
-                    resp.raise_for_status()
-                self._master_cache.pop(idec, None)
-                _, _, tracks = await self.get_master_and_tracks(idec, vod_data["hls_url"])
+                master_url = await resolve_master_url_fn()
+                self._master_cache.pop(master_key, None)
+                _, _, tracks = await self._fetch_master_cached(master_key, master_url, ttl=master_ttl)
                 track_url = tracks.get(track_id) or track_url
                 resp = await client.get(track_url)
             resp.raise_for_status()
@@ -234,28 +312,55 @@ class LiveVodProxyService:
         self._media_cache[cache_key] = {
             "text": media_text,
             "url": final_url,
-            "expiry": now_ts + 300,
+            "expiry": now_ts + media_ttl,
         }
         return media_text, final_url
 
+    async def get_media_playlist(self, idec: str, track_id: str, resolve_vod_fn) -> Tuple[str, str]:
+        """Vrátí původní VOD media playlist pro track_id (s automatickou obnovou CDN tokenu)."""
+        async def _resolve_url():
+            vod_data = await resolve_vod_fn(idec, allow_drm=False)
+            if not vod_data or not vod_data.get("hls_url"):
+                raise ValueError(f"VOD stream unavailable for {idec}")
+            return vod_data["hls_url"]
+
+        return await self._fetch_media_cached(
+            master_key=f"vod:{idec}",
+            track_id=track_id,
+            resolve_master_url_fn=_resolve_url,
+            media_ttl=300,
+            master_ttl=600,
+        )
+
+    async def get_timeshift_media_playlist(self, ch_code: str, track_id: str, resolve_live_fn) -> Tuple[str, str]:
+        """Vrátí živý 3h timeshift media playlist pro track_id (krátká 5s cache pro přibývající segmenty)."""
+        async def _resolve_url():
+            live_data = await resolve_live_fn(ch_code, allow_drm=False)
+            if not live_data or not live_data.get("timeshift_url"):
+                raise ValueError(f"Timeshift unavailable for {ch_code}")
+            return live_data["timeshift_url"]
+
+        return await self._fetch_media_cached(
+            master_key=f"ts:{ch_code}",
+            track_id=track_id,
+            resolve_master_url_fn=_resolve_url,
+            media_ttl=5,
+            master_ttl=120,
+        )
+
     @staticmethod
-    def slice_media_playlist_for_live(
-        media_text: str,
-        media_url: str,
-        starts_at: Optional[float],
-        now_ts: Optional[float] = None,
-        window_size: int = 6
-    ) -> str:
-        """Vyřízne z VOD media playlistu klouzavé živé okno podle času vysílání."""
+    def _parse_media_segments(media_text: str, media_url: str) -> Dict[str, Any]:
         lines = [line.strip() for line in media_text.splitlines() if line.strip()]
         version_line = "#EXT-X-VERSION:4"
         target_dur = 10
+        orig_seq = 0
         extra_headers: List[str] = []
-        segments: List[Tuple[float, str, Optional[str], str]] = []
+        segments: List[Dict[str, Any]] = []
 
         pending_inf: Optional[str] = None
         pending_dur: float = 10.0
         pending_byterange: Optional[str] = None
+        pending_pdt: Optional[float] = None
 
         for line in lines:
             if line.startswith("#EXTM3U"):
@@ -267,13 +372,19 @@ class LiveVodProxyService:
                     target_dur = int(float(line.split(":", 1)[1]))
                 except ValueError:
                     pass
-            elif line.startswith("#EXT-X-PLAYLIST-TYPE:") or line.startswith("#EXT-X-ENDLIST") or line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            elif line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                try:
+                    orig_seq = int(line.split(":", 1)[1])
+                except ValueError:
+                    pass
+            elif line.startswith("#EXT-X-PLAYLIST-TYPE:") or line.startswith("#EXT-X-ENDLIST"):
                 continue
             elif line.startswith("#EXT-X-MAP:") or line.startswith("#EXT-X-KEY:"):
-                # Přepíšeme případnou relativní URI v MAP/KEY na absolutní
                 def _abs_uri(m):
                     return f'URI="{urljoin(media_url, m.group(1))}"'
                 extra_headers.append(re.sub(r'URI="([^"]+)"', _abs_uri, line))
+            elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+                pending_pdt = _parse_pdt_ts(line.split(":", 1)[1])
             elif line.startswith("#EXTINF:"):
                 pending_inf = line
                 dur_part = line.split(":", 1)[1].split(",", 1)[0]
@@ -287,22 +398,48 @@ class LiveVodProxyService:
                 continue
             else:
                 if pending_inf is not None:
-                    segments.append((pending_dur, pending_inf, pending_byterange, urljoin(media_url, line)))
+                    segments.append({
+                        "dur": pending_dur,
+                        "inf": pending_inf,
+                        "br": pending_byterange,
+                        "pdt": pending_pdt,
+                        "url": urljoin(media_url, line),
+                    })
                     pending_inf = None
                     pending_byterange = None
+                    pending_pdt = None
 
+        return {
+            "version_line": version_line,
+            "target_dur": target_dur,
+            "orig_seq": orig_seq,
+            "extra_headers": extra_headers,
+            "segments": segments,
+        }
+
+    @classmethod
+    def slice_media_playlist_for_live(
+        cls,
+        media_text: str,
+        media_url: str,
+        starts_at: Optional[float],
+        now_ts: Optional[float] = None,
+        window_size: int = 6
+    ) -> str:
+        """Vyřízne z VOD media playlistu klouzavé živé okno podle času vysílání."""
+        parsed = cls._parse_media_segments(media_text, media_url)
+        segments = parsed["segments"]
         if not segments:
             return media_text
 
-        total_dur = sum(s[0] for s in segments)
+        total_dur = sum(s["dur"] for s in segments)
         ref_now = now_ts if now_ts is not None else time.time()
         elapsed = max(0.0, ref_now - starts_at) if starts_at else 0.0
 
-        # Najdeme index segmentu odpovídající aktuálnímu času pořadu
         cum = 0.0
         cur_idx = len(segments) - 1
-        for idx, (dur, _, _, _) in enumerate(segments):
-            cum += dur
+        for idx, seg in enumerate(segments):
+            cum += seg["dur"]
             if cum >= elapsed:
                 cur_idx = idx
                 break
@@ -317,22 +454,89 @@ class LiveVodProxyService:
 
         out_lines = [
             "#EXTM3U",
-            version_line,
-            f"#EXT-X-TARGETDURATION:{target_dur}",
+            parsed["version_line"],
+            f"#EXT-X-TARGETDURATION:{parsed['target_dur']}",
             f"#EXT-X-MEDIA-SEQUENCE:{win_start}",
         ]
-        out_lines.extend(extra_headers)
+        out_lines.extend(parsed["extra_headers"])
 
-        seg_start_offset = sum(s[0] for s in segments[:win_start])
-        for dur, inf_line, br_line, seg_url in segments[win_start:win_end]:
+        seg_start_offset = sum(s["dur"] for s in segments[:win_start])
+        for seg in segments[win_start:win_end]:
             if starts_at:
                 pdt = datetime.fromtimestamp(starts_at + seg_start_offset, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 out_lines.append(f"#EXT-X-PROGRAM-DATE-TIME:{pdt}")
-            out_lines.append(inf_line)
-            if br_line:
-                out_lines.append(br_line)
-            out_lines.append(seg_url)
-            seg_start_offset += dur
+            out_lines.append(seg["inf"])
+            if seg["br"]:
+                out_lines.append(seg["br"])
+            out_lines.append(seg["url"])
+            seg_start_offset += seg["dur"]
+
+        if finished:
+            out_lines.append("#EXT-X-ENDLIST")
+
+        return "\n".join(out_lines)
+
+    @classmethod
+    def slice_timeshift_playlist(
+        cls,
+        media_text: str,
+        media_url: str,
+        start_ts: int,
+        duration: int
+    ) -> str:
+        """Vyřízne z 3h ČT timeshift playlistu segmenty od start_ts až do konce pořadu nebo živé hrany.
+
+        Pokud pořad ještě neskončil (konec bufferu je před start_ts + duration), vrátí RFC 8216
+        EVENT playlist bez #EXT-X-ENDLIST, aby přehrávač začal od začátku pořadu a plynule
+        stahoval nově přibývající segmenty v reálném čase.
+        """
+        parsed = cls._parse_media_segments(media_text, media_url)
+        segments = parsed["segments"]
+        if not segments:
+            return media_text
+
+        # Spočítáme časové značky pro každý segment pomocí EXT-X-PROGRAM-DATE-TIME
+        cur_ts: Optional[float] = None
+        timed_segs: List[Tuple[int, float, float, Dict[str, Any]]] = []
+        for idx, seg in enumerate(segments):
+            if seg["pdt"] is not None:
+                cur_ts = seg["pdt"]
+            if cur_ts is None:
+                return media_text
+            seg_start = cur_ts
+            seg_end = cur_ts + seg["dur"]
+            timed_segs.append((idx, seg_start, seg_end, seg))
+            cur_ts = seg_end
+
+        end_ts = float(start_ts) + max(60, int(duration))
+        after_start = [item for item in timed_segs if item[2] > float(start_ts)]
+        if not after_start:
+            after_start = timed_segs[-3:]
+
+        last_avail_end = timed_segs[-1][2]
+        finished = last_avail_end > (end_ts + 15.0)
+        if finished:
+            selected = [item for item in after_start if item[1] < end_ts] or after_start[:1]
+        else:
+            selected = after_start
+
+        first_idx = selected[0][0]
+        out_lines = [
+            "#EXTM3U",
+            parsed["version_line"],
+            f"#EXT-X-TARGETDURATION:{parsed['target_dur']}",
+            f"#EXT-X-MEDIA-SEQUENCE:{parsed['orig_seq'] + first_idx}",
+            "#EXT-X-PLAYLIST-TYPE:EVENT",
+        ]
+        out_lines.extend(parsed["extra_headers"])
+
+        for _, seg_start, _, seg in selected:
+            pdt = datetime.fromtimestamp(seg_start, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            out_lines.append(f"#EXT-X-PROGRAM-DATE-TIME:{pdt}")
+            out_lines.append(seg["inf"])
+            if seg["br"]:
+                out_lines.append(seg["br"])
+            out_lines.append(seg["url"])
 
         if finished:
             out_lines.append("#EXT-X-ENDLIST")

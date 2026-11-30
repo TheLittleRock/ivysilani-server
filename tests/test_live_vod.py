@@ -138,3 +138,117 @@ def test_live_endpoint_uses_vod_fallback_when_drm_active():
         assert "#EXT-X-MEDIA-SEQUENCE:" in media_resp.text
         assert "https://cdn.example.com/1506v0/seg_" in media_resp.text
         assert "#EXT-X-ENDLIST" not in media_resp.text
+
+
+def test_slice_timeshift_playlist_in_progress_and_finished():
+    # Simulace 3h timeshift bufferu od 10:00:00 UTC po 10s segmentech (20 segmentů = 200s)
+    # 10:00:00 UTC = 1796032800
+    base_ts = 1796032800
+    ts_media = "\n".join(
+        [
+            "#EXTM3U",
+            "#EXT-X-VERSION:4",
+            "#EXT-X-TARGETDURATION:10",
+            "#EXT-X-MEDIA-SEQUENCE:5000",
+            "#EXT-X-PROGRAM-DATE-TIME:2026-11-30T10:00:00Z",
+        ]
+        + [f"#EXTINF:10.000,\nts_{i}.ts" for i in range(20)]
+    )
+
+    # 1. Pořad začal v base_ts + 50s a má trvat 300s (tedy ještě neskončil -> EVENT bez ENDLIST)
+    running = live_vod_proxy.slice_timeshift_playlist(
+        media_text=ts_media,
+        media_url="https://cdn.example.com/ts/full.m3u8",
+        start_ts=base_ts + 50,
+        duration=300,
+    )
+    assert "#EXT-X-PLAYLIST-TYPE:EVENT" in running
+    assert "#EXT-X-MEDIA-SEQUENCE:5005" in running
+    assert "https://cdn.example.com/ts/ts_5.ts" in running
+    assert "https://cdn.example.com/ts/ts_19.ts" in running
+    assert "ts_4.ts" not in running
+    assert "#EXT-X-ENDLIST" not in running
+
+    # 2. Pořad začal v base_ts + 50s a trval 60s (tedy už dávno skončil -> EVENT s ENDLIST)
+    finished = live_vod_proxy.slice_timeshift_playlist(
+        media_text=ts_media,
+        media_url="https://cdn.example.com/ts/full.m3u8",
+        start_ts=base_ts + 50,
+        duration=60,
+    )
+    assert "#EXT-X-PLAYLIST-TYPE:EVENT" in finished
+    assert "#EXT-X-MEDIA-SEQUENCE:5005" in finished
+    assert "https://cdn.example.com/ts/ts_5.ts" in finished
+    assert "https://cdn.example.com/ts/ts_10.ts" in finished
+    assert "ts_11.ts" not in finished
+    assert "#EXT-X-ENDLIST" in finished
+
+
+def test_startover_falls_back_to_timeshift_proxy_when_vod_not_ready_and_14d_epg():
+    import datetime
+    user = crud.get_user_by_username("admin")
+    token = user["user_token"]
+    now_ts = int(time.time())
+
+    # 1. Ověření 14denního catch-up okna v /api/epg/schedule/CH_1
+    old_start = now_ts - (12 * 86400)
+    old_date = datetime.datetime.fromtimestamp(old_start).strftime("%d.%m.%Y")
+    crud.upsert_epg_programme(
+        prog_id=f"ct1.cz_{old_start}",
+        channel_id="ct1.cz",
+        date_str=old_date,
+        start_ts=old_start,
+        end_ts=old_start + 1800,
+        start_time="10:00",
+        title="Archivní pořad před 12 dny",
+        description="",
+        idec="",
+        has_video=0,
+    )
+    sched_resp = client.get(f"/api/epg/schedule/CH_1?date={old_date}")
+    assert sched_resp.status_code == 200
+    items = sched_resp.json()["programmes"]
+    match_12d = next((i for i in items if i["start_ts"] == old_start), None)
+    assert match_12d is not None
+    assert match_12d["can_catchup"] is True
+
+    # 2. Právě běžící pořad na ČT24 bez VOD spadne na /api/timeshift-proxy
+    live_start = now_ts - 600
+    live_date = datetime.datetime.fromtimestamp(live_start).strftime("%d.%m.%Y")
+    crud.upsert_epg_programme(
+        prog_id=f"ct24.cz_{live_start}",
+        channel_id="ct24.cz",
+        date_str=live_date,
+        start_ts=live_start,
+        end_ts=live_start + 3600,
+        start_time="10:00",
+        title="Studio ČT24",
+        description="",
+        idec="226411058061130",
+        has_video=0,
+    )
+
+    mock_live_24 = {
+        "channel_id": "CH_24",
+        "title": "ČT24",
+        "url": "https://cdn.example.com/live24/master.m3u8",
+        "hls_url": "https://cdn.example.com/live24/master.m3u8",
+        "dash_url": None,
+        "timeshift_url": "https://cdn.example.com/ts24/master.m3u8",
+        "is_drm": False,
+        "manifest_type": "hls",
+    }
+    ts_master = """#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="1704",DEFAULT=YES,NAME="Czech",AUTOSELECT=YES,LANGUAGE="cs",URI="https://cdn.example.com/ts24/1704a/full.m3u8"
+#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=6447000,AUDIO="1704"
+https://cdn.example.com/ts24/1704v0/full.m3u8
+"""
+    with patch.object(ct_service, "resolve_vod_stream", new=AsyncMock(return_value=None)), \
+         patch.object(ct_service, "resolve_live_stream", new=AsyncMock(return_value=mock_live_24)), \
+         patch.object(live_vod_proxy, "get_timeshift_master_and_tracks", new=AsyncMock(return_value=(ts_master, "https://cdn.example.com/ts24/master.m3u8", {"v0": "https://cdn.example.com/ts24/1704v0/full.m3u8"}))):
+        ts_resp = client.get(f"/streaming/timeshift.php?token={token}&stream=3&start={live_start}&duration=3600")
+        assert ts_resp.status_code == 200
+        assert "/api/timeshift-proxy/CH_24/v0.m3u8" in ts_resp.text
+        assert f"start={live_start}" in ts_resp.text
+

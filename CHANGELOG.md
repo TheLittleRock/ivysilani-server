@@ -6,6 +6,22 @@ Formát vychází z [Keep a Changelog](https://keepachangelog.com/cs/1.0.0/) a p
 
 ---
 
+## [2.3.6] - 2026-11-30
+
+### Přidáno (Added)
+- **Přehrávání běžících pořadů od začátku (Start-over) i bez VOD archivu:**
+  - Přidán endpoint `/api/timeshift-proxy/{ch_code}/{track_id}.m3u8` a metoda `LiveVodProxyService.slice_timeshift_playlist`, která z 3hodinového ČT timeshift bufferu vyřízne segmenty přesně od `start_ts` pomocí `#EXT-X-PROGRAM-DATE-TIME` značek.
+  - Pokud pořad ještě neskončil, playlist používá `#EXT-X-PLAYLIST-TYPE:EVENT` (bez `#EXT-X-ENDLIST`), takže přehrávač začne od začátku pořadu a průběžně načítá nově přibývající živé segmenty; u již skončených pořadů ořízne konec a přidá `#EXT-X-ENDLIST`.
+  - Do Web UI ([index.html](file:///home/ubuntu_laptop/Python/IVysilani/app/templates/index.html)) přidáno tlačítko **„Od začátku“** u aktuálně běžícího pořadu a opraven timeshift fallback v `playCatchup` (předává `currentChannelId` a uživatelský token).
+
+### Změněno / Opraveno (Changed / Fixed)
+- **Sjednocení Catch-up & EPG okna na plných 14 dní:**
+  - EPG scraper (`app/services/epg_service.py`) nyní stahuje TV program pro **14 dní zpět** až +7 dní dopředu (`range(-14, 8)`) a maže záznamy starší než 15 dní.
+  - Web UI (`/api/epg/schedule/{channel_id}` a kalendář v `index.html`) rozšířeno z 7 na **14 dní zpět**.
+  - Sjednocený catch-up resolver `_resolve_catchup_response` v `app/api/xtream.py` nejprve ověří dostupnost nešifrovaného VOD streamu (aby u živých pořadů bez archivu nedocházelo k chybě 404) a při jeho nedostupnosti plynule přepne na timeshift proxy.
+
+---
+
 ## [2.3.5] - 2026-11-30
 
 ### Opraveno (Fixed)

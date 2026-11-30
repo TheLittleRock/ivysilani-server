@@ -140,7 +140,7 @@ async def scrape_ct_schedule_for_date(target_date: datetime.date, client: httpx.
         return 0
 
 async def update_external_epg():
-    """Periodicky aktualizuje TV program ČT z webu ceskatelevize.cz pro předchozích 7 dní i následujících 7 dní."""
+    """Periodicky aktualizuje TV program ČT z webu ceskatelevize.cz pro předchozích 14 dní i následujících 7 dní."""
     global _cached_epg_xml, _cached_epg_time
     logger.info("Spouštím aktualizaci TV programu a EPG z oficiálního webu České televize...")
 
@@ -155,15 +155,15 @@ async def update_external_epg():
         total_progs = 0
 
         async with httpx.AsyncClient(headers=headers, timeout=20.0, follow_redirects=True) as client:
-            # Stahujeme program: -7 dní (pro Catchup) až +7 dní (pro EPG dopředu)
-            for day_offset in range(-7, 8):
+            # Stahujeme program: -14 dní (pro Catchup) až +7 dní (pro EPG dopředu)
+            for day_offset in range(-14, 8):
                 day = now_dt + datetime.timedelta(days=day_offset)
                 saved = await scrape_ct_schedule_for_date(day, client)
                 total_progs += saved
                 await asyncio.sleep(0.2)
 
-        # Pročištění EPG staršího než 14 dní
-        cutoff_ts = int(time.time()) - (14 * 86400)
+        # Pročištění EPG staršího než 15 dní (plné zachování 14denního catch-up okna)
+        cutoff_ts = int(time.time()) - (15 * 86400)
         crud.clear_old_epg(cutoff_ts)
 
         # Regenerace XMLTV cache

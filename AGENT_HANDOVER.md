@@ -8,7 +8,7 @@
 
 ## 1. Základní informace a stav projektu
 
-- **Verze projektu:** `2.3.5` (definována v `app/version.py`)
+- **Verze projektu:** `2.3.6` (definována v `app/version.py`)
 - **Stav:** Plně funkční a nasazeno v produkci
 - **Repozitář:** `https://github.com/TheLittleRock/ivysilani-server.git` (větev `main`)
 - **Lokální cesta:** `/home/ubuntu_laptop/Python/IVysilani`
@@ -78,13 +78,12 @@ flowchart TD
   - Endpoint `/stream/live/{channel_id}` automaticky detekuje playabilitu aktuálního pořadu a volitelně servíruje DASH Widevine relaci nebo přímý HLS stream.
   - **Live TV Pre-warmer & Keep-Alive:** Asynchronní smyčka v `main.py` každých 45 sekund přednačítá a udržuje čerstvé CDN tokeny a živé EPG pro hlavní stanice (`CH_1`, `CH_2`, `CH_24`, `CH_4`, `CH_5`, `CH_6`), což snižuje latenci přepínání programů v IPTV přehrávačích pod 10 ms.
 
-### B. EPG & Timeshift / Catch-up Scraper (`app/services/epg_service.py`, `app/api/xtream.py`)
-- Scraper pravidelně stahuje kompletní TV program pro všech 14 stanic z `ceskatelevize.cz` v okně 14 dní (dnes ± 7 dní).
+### B. EPG & Timeshift / Catch-up Scraper (`app/services/epg_service.py`, `app/api/xtream.py`, `app/services/live_vod.py`)
+- Scraper pravidelně stahuje kompletní TV program pro všech 14 stanic z `ceskatelevize.cz` v okně **14 dní zpět až +7 dní dopředu** (`range(-14, 8)`), přičemž databáze uchovává záznamy 15 dní. Web UI i M3U/Xtream konzistentně podporují **14denní catch-up**.
 - Každý pořad v tabulce `epg_programmes` má uložen název, popis, začátek, konec a `idec` kód.
-- **Catch-up routing:** Když klient pošle požadavek na zpětné zhlédnutí přes `/streaming/timeshift.php` nebo `/timeshift/...`:
-  1. Server vyhledá v EPG přesný pořad podle času vysílání.
-  2. Pokud najde `idec`, přesměruje na čistý VOD HLS stream pořadu (`/api/hls/master/{idec}.m3u8`).
-  3. Pokud ne, přesměruje na unencrypted HbbTV timeshift stream ČT s patřičným časovým oknem.
+- **Catch-up & Start-over routing:** Když klient pošle požadavek na zpětné zhlédnutí nebo přehrání běžícího pořadu od začátku přes `/streaming/timeshift.php`, `/timeshift/...` nebo `/live/...?utc=...`:
+  1. Server vyhledá v EPG přesný pořad podle času vysílání a ověří, zda pro jeho `idec` existuje nešifrovaný HbbTV VOD stream. Pokud ano, přesměruje na `/api/hls/master/{idec}.m3u8?quality=1080p`.
+  2. Pokud VOD ještě neexistuje (např. živě běžící zprávy nebo sport) nebo nemá VOD práva, server použije `/api/timeshift-proxy/{ch_code}/{track_id}.m3u8`, který z 3hodinového timeshift bufferu ČT vyřízne segmenty přesně od `start_ts`. U probíhajících pořadů vrací `#EXT-X-PLAYLIST-TYPE:EVENT` bez `#EXT-X-ENDLIST` (přehrávání od začátku až do živého konce).
 - **Podporované časové formáty:** `YYYY-MM-DD:HH-MM`, `YYYYMMDDHHMMSS`, `YYYYMMDDHHMM`, Unix timestamp.
 
 ### C. Vertikální plakáty & Image Proxy (`app/services/image_proxy.py`, `scripts/enrich_all.py`)
