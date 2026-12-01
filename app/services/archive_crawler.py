@@ -66,6 +66,15 @@ SPECIAL_SHOWS: List[str] = [
     "12701251153-stardance",
     "13478071605-oktopus",
     "10195164142-vypravej",
+    "1126666764-toulava-kamera",
+    "1186000189-13-komnata",
+    "1097429889-cerne-ovce",
+    "10090925908-vsechnoparty",
+    "10441294653-hyde-park-civilizace",
+    "1095927644-kalendarium",
+    "1096911352-objektiv",
+    "10084897100-kluci-v-akci",
+    "1148499747-sama-doma",
 ]
 
 class ArchiveCrawler:
@@ -130,7 +139,9 @@ class ArchiveCrawler:
                 )
 
             # Pro seriály automaticky obohatíme metadata a zarovnáme série a epizody podle TMDb
-            if show_data.get("show_type") == "series" and len(show_data.get("episodes", [])) >= 2:
+            eps_list = show_data.get("episodes", [])
+            is_year_periodical = bool(eps_list) and all(ep.get("season", 1) >= 1950 for ep in eps_list)
+            if show_data.get("show_type") == "series" and len(eps_list) >= 2 and not is_year_periodical:
                 try:
                     from app.services.tmdb_service import tmdb_service
                     enrich = await tmdb_service.enrich_show_metadata(show_data)

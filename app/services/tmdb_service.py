@@ -298,6 +298,16 @@ class TMDBService:
         if not show:
             return {"status": "error", "message": f"Show {show_id} not found", "matched": 0}
 
+        local_eps = crud.get_episodes_by_show(show_id)
+        if not local_eps:
+            return {"status": "no_local_episodes", "matched": 0}
+
+        # Periodické pořady rozdělené podle ročníků (>= 1950, např. Toulavá kamera 2003..2026) nezarovnáváme podle TMDb
+        existing_seasons = set(ep.get("season", 1) for ep in local_eps)
+        if existing_seasons and all(s >= 1950 for s in existing_seasons):
+            self.mark_show_aligned(show_id)
+            return {"status": "periodical_year_seasons", "matched": 0, "seasons": sorted(existing_seasons)}
+
         tid = tmdb_id or show.get("tmdb_id")
         if not tid:
             enrich = await self.enrich_show_metadata(show)
@@ -318,12 +328,8 @@ class TMDBService:
             return {"status": "no_tmdb_episodes", "message": f"No episodes on TMDb for {tid}", "matched": 0}
 
         tmdb_seasons = sorted(list(set(e["season"] for e in tmdb_eps)))
-        local_eps = crud.get_episodes_by_show(show_id)
-        if not local_eps:
-            return {"status": "no_local_episodes", "matched": 0}
 
         # Pokud má TMDb pouze 1 sérii a lokální díly už jsou všechny v sérii 1 bez anomálií a s odpovídajícími čísly, není třeba přepočítávat
-        existing_seasons = set(ep.get("season", 1) for ep in local_eps)
         has_anomalous_seasons = any(s > 30 or s < 1 for s in existing_seasons) or len(existing_seasons) > 1
         if len(tmdb_seasons) <= 1 and not has_anomalous_seasons and len(existing_seasons) <= 1:
             existing_nums = [ep.get("episode_num", 0) for ep in local_eps]

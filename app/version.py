@@ -3,8 +3,8 @@
 import subprocess
 from typing import Dict, Any
 
-__version__ = "2.3.6"
-__release_date__ = "2026-11-30"
+__version__ = "2.3.7"
+__release_date__ = "2026-12-01"
 __app_name__ = "iVysílání Server"
 
 def get_git_commit() -> str:

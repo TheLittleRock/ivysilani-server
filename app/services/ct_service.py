@@ -649,22 +649,24 @@ class CTService:
         self._cache[f"vod_{idec}"] = {"data": result, "expiry": time.time() + 1800}
         return result
 
-    async def get_episodes_for_programme(
+    async def _fetch_episodes_page(
         self,
+        client: httpx.AsyncClient,
         programme_id: str,
         season_id: Optional[str] = None,
         only_playable: bool = False,
-        limit: int = 50,
+        limit: int = 100,
         offset: int = 0,
         order_by: str = "oldest"
-    ) -> List[Dict[str, Any]]:
-        """Získá reálné epizody pro daný pořad z ČT GraphQL query GetEpisodes."""
+    ) -> Tuple[List[Dict[str, Any]], int, List[Dict[str, Any]]]:
+        """Načte jednu stránku epizod a metadata řad z ČT GraphQL query GetEpisodes."""
         url = "https://api.ceskatelevize.cz/graphql/"
         params = {"client": "iVysilaniWeb", "version": "1.131.1", "use-new-playability": "true"}
         query = """
         query GetEpisodes($id: String!, $seasonId: String, $limit: PaginationAmount!, $offset: Int!, $orderBy: EpisodeOrderByType, $keyword: String, $onlyPlayable: Boolean) {
           programme(legacySidpOrIdp: $id) {
             id
+            seasons { id title }
             episodes(seasonId: $seasonId, limit: $limit, offset: $offset, orderBy: $orderBy, keyword: $keyword, onlyPlayable: $onlyPlayable) {
               totalCount
               items {
@@ -690,18 +692,139 @@ class CTService:
             "orderBy": order_by,
             "onlyPlayable": only_playable
         }
+        r = await client.post(url, params=params, json={"query": query, "variables": variables})
+        if r.status_code != 200:
+            return [], 0, []
+        data = r.json()
+        programme_data = (data.get("data") or {}).get("programme") or {}
+        if not programme_data:
+            return [], 0, []
+        episodes_obj = programme_data.get("episodes") or {}
+        items = episodes_obj.get("items") or []
+        total_count = int(episodes_obj.get("totalCount") or 0)
+        seasons = programme_data.get("seasons") or []
+        return items, total_count, seasons
+
+    async def get_episodes_for_programme(
+        self,
+        programme_id: str,
+        season_id: Optional[str] = None,
+        only_playable: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+        order_by: str = "oldest"
+    ) -> List[Dict[str, Any]]:
+        """Získá jednu stránku epizod pro daný pořad z ČT GraphQL query GetEpisodes."""
         try:
             async with httpx.AsyncClient(headers=self._headers, timeout=12.0) as client:
-                r = await client.post(url, params=params, json={"query": query, "variables": variables})
-                if r.status_code == 200:
-                    data = r.json()
-                    programme_data = (data.get("data") or {}).get("programme") or {}
-                    episodes_obj = programme_data.get("episodes") or {}
-                    items = episodes_obj.get("items") or []
-                    return items
+                items, _, _ = await self._fetch_episodes_page(
+                    client,
+                    programme_id=programme_id,
+                    season_id=season_id,
+                    only_playable=only_playable,
+                    limit=limit,
+                    offset=offset,
+                    order_by=order_by,
+                )
+                return items
         except Exception as e:
             logger.warning(f"Error fetching GraphQL episodes for programme {programme_id}: {e}")
         return []
+
+    async def get_all_episodes_for_programme(
+        self,
+        programme_ids: List[str],
+        season_id: Optional[str] = None,
+        only_playable: bool = False,
+        order_by: str = "oldest",
+        page_size: int = 100,
+        max_episodes: int = 5000,
+        auto_playable_threshold: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Stránkovaně načte všechny epizody pořadu (nebo řady) přes ČT GraphQL API."""
+        candidate_ids = [str(pid) for pid in programme_ids if pid]
+        if not candidate_ids:
+            return [], []
+
+        effective_limit = min(max(1, page_size), 100)
+        all_items: List[Dict[str, Any]] = []
+        gql_seasons: List[Dict[str, Any]] = []
+
+        try:
+            async with httpx.AsyncClient(headers=self._headers, timeout=15.0) as client:
+                active_id = None
+                first_items: List[Dict[str, Any]] = []
+                total_count = 0
+
+                for cid in candidate_ids:
+                    items, tc, seasons = await self._fetch_episodes_page(
+                        client,
+                        programme_id=cid,
+                        season_id=season_id,
+                        only_playable=only_playable,
+                        limit=effective_limit,
+                        offset=0,
+                        order_by=order_by,
+                    )
+                    if items or tc > 0 or seasons:
+                        active_id = cid
+                        first_items = items
+                        total_count = tc
+                        gql_seasons = seasons
+                        break
+
+                if not active_id:
+                    return [], []
+
+                # U velmi rozsáhlých archivů s většinou nedostupných dílů přepneme na only_playable=True
+                if (
+                    auto_playable_threshold is not None
+                    and not only_playable
+                    and total_count > auto_playable_threshold
+                ):
+                    p_items, p_tc, _ = await self._fetch_episodes_page(
+                        client,
+                        programme_id=active_id,
+                        season_id=season_id,
+                        only_playable=True,
+                        limit=effective_limit,
+                        offset=0,
+                        order_by=order_by,
+                    )
+                    if p_items or p_tc == 0:
+                        only_playable = True
+                        first_items = p_items
+                        total_count = p_tc
+
+                if not first_items:
+                    return [], gql_seasons
+
+                all_items.extend(first_items)
+                offset = len(first_items)
+
+                while len(all_items) < max_episodes and (total_count == 0 or len(all_items) < total_count):
+                    if len(first_items) < effective_limit and total_count <= len(all_items):
+                        break
+                    batch_limit = min(effective_limit, max_episodes - len(all_items))
+                    items, _, _ = await self._fetch_episodes_page(
+                        client,
+                        programme_id=active_id,
+                        season_id=season_id,
+                        only_playable=only_playable,
+                        limit=batch_limit,
+                        offset=offset,
+                        order_by=order_by,
+                    )
+                    if not items:
+                        break
+                    all_items.extend(items)
+                    offset += len(items)
+                    if len(items) < batch_limit:
+                        break
+        except Exception as e:
+            logger.warning(f"Error paginating GraphQL episodes for {candidate_ids}: {e}")
+
+        return all_items, gql_seasons
 
     async def search_shows_graphql(self, keyword: str, limit: int = 30, only_playable: bool = False) -> List[Dict[str, Any]]:
         """Vyhledá pořady přímo v ČT GraphQL API přes SearchShows."""
@@ -929,7 +1052,7 @@ class CTService:
                 is_periodical_or_daily = (
                     any(slug.startswith(x) for x in ['1097181328-udalosti', '10393496397-udalosti-za-okamzik-a-pocasi', '1097181328', '10393496397'])
                     or (has_datetime_previews and not has_season_series and any(k in genre.lower() for k in ['zpravodaj', 'publicist', 'počasí', 'magazín', 'zábav']))
-                    or any(k in title.lower() for k in ['události', 'počasí', 'zprávy', 'černé ovce', 'sama doma', 'studio 6', 'toulavá kamera', 'hyde park'])
+                    or any(k in title.lower() for k in ['události', 'počasí', 'zprávy', 'černé ovce', 'sama doma', 'studio 6', 'toulavá kamera', 'hyde park', 'kalendárium', 'objektiv'])
                 )
 
                 # Přesná detekce typu (seriál vs. film)
@@ -1002,18 +1125,32 @@ class CTService:
 
                 episodes = []
                 seen_idecs = set()
+                query_ids = list(dict.fromkeys([str(x) for x in [show_id, programme_id] if x]))
 
                 if show_type == "series" and is_periodical_or_daily:
                     # Periodický nebo denní pořad (Události, Počasí, Zprávy, Toulavá kamera, Sama doma...)
-                    # 1. Zkusíme načíst nejnovější epizody z GraphQL
-                    gql_items = []
-                    if programme_id:
-                        gql_items = await self.get_episodes_for_programme(programme_id, limit=50, order_by="lastTvBroadcast")
-                        if not gql_items:
-                            gql_items = await self.get_episodes_for_programme(programme_id, limit=50, order_by="newest")
+                    # Denní zpravodajství má 10 000+ relací (omezíme na posledních 1000), archivní magazíny bereme celé (až 5000)
+                    is_daily_news = any(k in title.lower() for k in ['události', 'počasí', 'zprávy', 'studio 6', 'branky'])
+                    max_periodical_eps = 1000 if is_daily_news else 5000
 
-                    # 2. Zpracujeme epizody z GraphQL
-                    day_counts = {}
+                    gql_items, _ = await self.get_all_episodes_for_programme(
+                        query_ids,
+                        only_playable=True,
+                        order_by="lastTvBroadcast",
+                        page_size=100,
+                        max_episodes=max_periodical_eps,
+                    )
+                    if not gql_items:
+                        gql_items, _ = await self.get_all_episodes_for_programme(
+                            query_ids,
+                            only_playable=True,
+                            order_by="newest",
+                            page_size=100,
+                            max_episodes=max_periodical_eps,
+                        )
+
+                    # 2. Zpracujeme epizody z GraphQL (klíčujeme počítadlo podle (rok, den v roce))
+                    day_counts: Dict[Tuple[int, int], int] = {}
                     for item in gql_items:
                         p_idec = str(item.get("id") or "")
                         if not p_idec or p_idec in seen_idecs:
@@ -1021,8 +1158,9 @@ class CTService:
                         seen_idecs.add(p_idec)
                         raw_ep_title = item.get("title") or title
                         season_val, yday, formatted_date = parse_periodical_date(raw_ep_title, p_idec)
-                        day_counts[yday] = day_counts.get(yday, 0) + 1
-                        ep_num = yday if day_counts[yday] == 1 else yday * 10 + (day_counts[yday] - 1)
+                        day_key = (season_val, yday)
+                        day_counts[day_key] = day_counts.get(day_key, 0) + 1
+                        ep_num = yday if day_counts[day_key] == 1 else yday * 10 + (day_counts[day_key] - 1)
                         ep_imgs = item.get("images") or {}
                         ep_img = ep_imgs.get("card") or image_url
 
@@ -1048,8 +1186,9 @@ class CTService:
                         dt_str = p.get("date", {}).get("datetime") or ""
                         raw_ep_title = p.get("title") or title
                         season_val, yday, formatted_date = parse_periodical_date(raw_ep_title, p_idec, dt_str=dt_str)
-                        day_counts[yday] = day_counts.get(yday, 0) + 1
-                        ep_num = yday if day_counts[yday] == 1 else yday * 10 + (day_counts[yday] - 1)
+                        day_key = (season_val, yday)
+                        day_counts[day_key] = day_counts.get(day_key, 0) + 1
+                        ep_num = yday if day_counts[day_key] == 1 else yday * 10 + (day_counts[day_key] - 1)
                         p_imgs = p.get("images") or {}
                         p_img = p_imgs.get("card({\"height\":270,\"width\":480})") or p_imgs.get("card") or image_url
 
@@ -1068,29 +1207,65 @@ class CTService:
 
                 elif show_type == "series":
                     gql_episodes = []
+                    seen_gql_ids = set()
 
-                    # Pokud máme seznam řad (seasons_list), projdeme každou řadu zvlášť
-                    if seasons_list and programme_id:
-                        for s_item in seasons_list:
+                    def _append_unique_gql(items_list: List[Dict[str, Any]], forced_season: Optional[int] = None):
+                        for ep_item in items_list:
+                            eid = str(ep_item.get("id") or "")
+                            if not eid or eid in seen_gql_ids:
+                                continue
+                            seen_gql_ids.add(eid)
+                            if forced_season is not None:
+                                ep_item["_resolved_season"] = forced_season
+                            gql_episodes.append(ep_item)
+
+                    # Pokud máme seznam řad/skupin, projdeme je s kompletním stránkováním
+                    active_seasons = list(seasons_list)
+                    if not active_seasons and query_ids:
+                        # Zkusíme přednačíst řady z GraphQL spolu s prvními epizodami
+                        unfiltered_eps, gql_seasons = await self.get_all_episodes_for_programme(
+                            query_ids,
+                            only_playable=False,
+                            order_by="oldest",
+                            page_size=100,
+                            max_episodes=5000,
+                            auto_playable_threshold=500,
+                        )
+                        if gql_seasons:
+                            active_seasons = gql_seasons
+                        else:
+                            _append_unique_gql(unfiltered_eps)
+
+                    if active_seasons and query_ids:
+                        for s_item in active_seasons:
                             s_id = s_item.get("id")
                             s_title = s_item.get("title") or ""
                             if s_id:
-                                s_eps = await self.get_episodes_for_programme(programme_id, season_id=s_id, limit=50, order_by="oldest")
+                                s_eps, _ = await self.get_all_episodes_for_programme(
+                                    query_ids,
+                                    season_id=s_id,
+                                    only_playable=False,
+                                    order_by="oldest",
+                                    page_size=100,
+                                    max_episodes=2000,
+                                    auto_playable_threshold=500,
+                                )
                                 s_num = parse_season_number(s_title, default=1)
-                                for ep_item in s_eps:
-                                    ep_item["_resolved_season"] = s_num
-                                gql_episodes.extend(s_eps)
+                                _append_unique_gql(s_eps, forced_season=s_num)
 
-                    # Pokud nic nepřišlo po řadách nebo řady nebyly definovány, zkusíme bez filtru
-                    if not gql_episodes and programme_id:
-                        page1 = await self.get_episodes_for_programme(programme_id, limit=50, offset=0, order_by="oldest")
-                        gql_episodes.extend(page1)
-                        if len(page1) == 50:
-                            page2 = await self.get_episodes_for_programme(programme_id, limit=50, offset=50, order_by="oldest")
-                            gql_episodes.extend(page2)
-                            if len(page2) == 50:
-                                page3 = await self.get_episodes_for_programme(programme_id, limit=50, offset=100, order_by="oldest")
-                                gql_episodes.extend(page3)
+                        # Pokud existují pouze 'group:' bloky nebo zůstaly epizody mimo definované řady,
+                        # načteme také kompletní bezfiltrový seznam (duplicity se odfiltrují přes seen_gql_ids).
+                        has_real_seasons = any(str(s.get("id", "")).startswith("season:") for s in active_seasons)
+                        if not has_real_seasons or not gql_episodes:
+                            unfiltered_eps, _ = await self.get_all_episodes_for_programme(
+                                query_ids,
+                                only_playable=False,
+                                order_by="oldest",
+                                page_size=100,
+                                max_episodes=5000,
+                                auto_playable_threshold=500,
+                            )
+                            _append_unique_gql(unfiltered_eps)
 
                     season_counters: Dict[int, int] = defaultdict(int)
                     for idx, ep_item in enumerate(gql_episodes, start=1):

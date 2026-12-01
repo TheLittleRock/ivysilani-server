@@ -6,6 +6,20 @@ Formát vychází z [Keep a Changelog](https://keepachangelog.com/cs/1.0.0/) a p
 
 ---
 
+## [2.3.7] - 2026-12-01
+
+### Opraveno (Fixed)
+- **Kompletní indexace velmi dlouhých pořadů a seriálů:**
+  - Opraveno selhávající GraphQL ID při načítání epizod v `CTService.scrape_show_metadata`: dotazy `programme(legacySidpOrIdp: ...)` nyní primárně používají kanonické `show_id` (s fallbackem na `programme_id`), protože hexadecimální ID z `ROOT_QUERY` u řady pořadů (např. *Toulavá kamera*, *Černé ovce*, *Všechnopárty*) vracelo `NOT_FOUND`.
+  - Přidáno úplné stránkování po 100 epizodách (`get_all_episodes_for_programme`) pro periodické pořady i klasické seriály (odstraněn původní limit 50 epizod pro periodické pořady a řady i strop 150 epizod pro bezřadové seriály).
+  - Odlišeny skutečné `season:` řady od tematických `group:` bloků (např. *Kouzelná školka*, *Cestománie*), aby se u pořadů s tematickými skupinami nevynechávaly ostatní epizody.
+  - Pro obří archivy (`> 500` záznamů) zavedeno automatické přepnutí na `only_playable=True`, aby se místo stovek nehratelných záznamů zaindexovaly všechny dostupné díly.
+  - Opraveno klíčování počítadla `day_counts` u periodických pořadů na `(rok, den_v_roce)`, čímž se zabránilo kolizím čísel dílů napříč různými ročníky (2003–2026).
+  - Ročníkové periodické pořady (`season >= 1950`) jsou v `TMDBService.align_show_episodes` a `ArchiveCrawler.index_show` chráněny před zbytečným přepisem podle TMDb.
+  - Rozšířen `SPECIAL_SHOWS` o klíčové dlouhé pořady (*Toulavá kamera*, *13. komnata*, *Černé ovce*, *Všechnopárty*, *Hyde Park Civilizace*, *Kalendárium*, *Objektiv*, *Kluci v akci*, *Sama doma*) a přeindexovány všechny zkrácené pořady v produkční databázi.
+
+---
+
 ## [2.3.6] - 2026-11-30
 
 ### Přidáno (Added)
